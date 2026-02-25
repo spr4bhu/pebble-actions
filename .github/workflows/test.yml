@@ -1,0 +1,106 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install actionlint
+        run: |
+          bash <(curl -s https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-bash.sh)
+
+      - name: Lint workflow files
+        run: ./actionlint
+
+      - name: Run shellcheck on scripts
+        run: shellcheck scripts/*.sh
+
+  build:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pebble SDK
+        uses: ./
+        id: pebble
+
+      - name: Build sample app
+        working-directory: test/sample-app
+        run: pebble build
+
+      - name: Validate PBW
+        run: bash scripts/validate-pbw.sh test/sample-app/build/sample-app.pbw "aplite basalt chalk diorite emery"
+
+      - name: Write build failure summary
+        if: failure()
+        run: echo "## Build Failed" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PBW
+        uses: actions/upload-artifact@v4
+        with:
+          name: sample-app-pbw
+          path: test/sample-app/build/sample-app.pbw
+
+  screenshot:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Tests the screenshot mechanism; the reusable workflow handles the
+        # full platform matrix.
+        platform: [basalt]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Pebble SDK
+        uses: ./
+        with:
+          install-emulator-deps: "true"
+          cache-write: "false"
+
+      - name: Download PBW
+        uses: actions/download-artifact@v4
+        with:
+          name: sample-app-pbw
+          path: test/sample-app/build/
+
+      - name: Start Xvfb
+        run: |
+          Xvfb :99 -screen 0 1024x768x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Install app on emulator
+        run: pebble install --emulator ${{ matrix.platform }} test/sample-app/build/sample-app.pbw
+
+      - name: Wait for app to render
+        run: sleep 8
+
+      - name: Capture screenshot
+        run: pebble screenshot --emulator ${{ matrix.platform }} --no-open test/sample-app/screenshot-${{ matrix.platform }}.png
+
+      - name: Kill emulator
+        if: always()
+        run: pebble kill --force
+
+      - name: Validate screenshot
+        run: |
+          file test/sample-app/screenshot-${{ matrix.platform }}.png | grep -q "PNG image data"
+
+      - name: Upload screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-${{ matrix.platform }}
+          path: test/sample-app/screenshot-${{ matrix.platform }}.png

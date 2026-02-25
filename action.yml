@@ -1,0 +1,99 @@
+name: Setup Pebble SDK
+description: Install pebble-tool and the Pebble SDK for building Pebble apps in CI
+
+branding:
+  icon: watch
+  color: orange
+
+inputs:
+  sdk-version:
+    description: >
+      Pebble SDK version to install. Use "latest" to auto-resolve the most
+      recent version from the SDK API.
+    default: "latest"
+  pebble-tool-version:
+    description: >
+      Pin pebble-tool to a specific version. Leave empty to install the latest.
+    default: ""
+  install-emulator-deps:
+    description: Install Xvfb and other dependencies needed for emulator screenshots.
+    default: "false"
+  cache-write:
+    description: >
+      Set to "false" to use read-only cache (prevents race conditions when
+      multiple matrix jobs run in parallel).
+    default: "true"
+
+outputs:
+  sdk-version:
+    description: The resolved SDK version that was installed
+    value: ${{ steps.resolve-sdk.outputs.sdk-version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install system dependencies
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq libsdl1.2debian libfdt1 nodejs npm
+
+    - name: Install Xvfb (emulator deps)
+      if: inputs.install-emulator-deps == 'true'
+      shell: bash
+      run: |
+        sudo apt-get install -y -qq xvfb
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@v4
+
+    - name: Install pebble-tool
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.pebble-tool-version }}" ]; then
+          uv tool install "pebble-tool==${{ inputs.pebble-tool-version }}"
+        else
+          uv tool install pebble-tool
+        fi
+
+    - name: Resolve SDK version
+      id: resolve-sdk
+      shell: bash
+      run: |
+        SDK_VERSION="${{ inputs.sdk-version }}"
+        if [ "$SDK_VERSION" = "latest" ]; then
+          RESOLVED=$(curl -sf https://sdk.repebble.com/v1/files/sdk-core/latest | python3 -c "import sys,json; print(json.load(sys.stdin)['version'])")
+          echo "Resolved latest SDK version: $RESOLVED"
+        else
+          RESOLVED="$SDK_VERSION"
+          echo "Using specified SDK version: $RESOLVED"
+        fi
+        echo "sdk-version=$RESOLVED" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Pebble SDK
+      if: inputs.cache-write == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ~/.pebble-sdk/SDKs
+        key: pebble-sdk-${{ steps.resolve-sdk.outputs.sdk-version }}-${{ runner.os }}
+
+    - name: Cache Pebble SDK (read-only)
+      if: inputs.cache-write != 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.pebble-sdk/SDKs
+        key: pebble-sdk-${{ steps.resolve-sdk.outputs.sdk-version }}-${{ runner.os }}
+
+    - name: Install Pebble SDK
+      shell: bash
+      run: |
+        RESOLVED="${{ steps.resolve-sdk.outputs.sdk-version }}"
+        output=$(pebble sdk install "$RESOLVED" 2>&1) || {
+          if echo "$output" | grep -q "already installed"; then
+            echo "SDK $RESOLVED already installed (from cache)"
+          else
+            echo "::error::SDK install failed"
+            echo "$output"
+            exit 1
+          fi
+        }

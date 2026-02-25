@@ -1,0 +1,163 @@
+name: Pebble CI
+
+on:
+  workflow_call:
+    inputs:
+      sdk-version:
+        description: SDK version to install. Use "latest" for the most recent.
+        type: string
+        default: "latest"
+      pebble-tool-version:
+        description: Pin pebble-tool to a specific version. Leave empty for latest.
+        type: string
+        default: ""
+      project-path:
+        description: Path to the Pebble project directory.
+        type: string
+        default: "."
+      enable-screenshots:
+        description: Take emulator screenshots for each target platform.
+        type: boolean
+        default: false
+      create-release:
+        description: Create a GitHub Release on tag push with the .pbw and screenshots.
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      platforms: ${{ steps.detect-platforms.outputs.platforms }}
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@v4
+
+      - name: Checkout pebble-actions
+        uses: actions/checkout@v4
+        with:
+          repository: spr4bhu/pebble-actions
+          ref: v1
+          path: .pebble-actions
+
+      - name: Setup Pebble SDK
+        uses: spr4bhu/pebble-actions@v1
+        id: pebble
+        with:
+          sdk-version: ${{ inputs.sdk-version }}
+          pebble-tool-version: ${{ inputs.pebble-tool-version }}
+
+      - name: Detect target platforms
+        id: detect-platforms
+        working-directory: ${{ inputs.project-path }}
+        run: |
+          platforms=$(jq -c '.pebble.targetPlatforms' package.json)
+          echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
+          echo "Detected platforms: $platforms"
+
+      - name: Build
+        working-directory: ${{ inputs.project-path }}
+        run: pebble build
+
+      - name: Validate PBW
+        working-directory: ${{ inputs.project-path }}
+        run: |
+          expected=$(jq -r '.pebble.targetPlatforms | join(" ")' package.json)
+          bash "$GITHUB_WORKSPACE/.pebble-actions/scripts/validate-pbw.sh" build/*.pbw "$expected"
+
+      - name: Write build failure summary
+        if: failure()
+        run: |
+          echo "## Build Failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "SDK version: ${{ steps.pebble.outputs.sdk-version }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload PBW
+        uses: actions/upload-artifact@v4
+        with:
+          name: pebble-app-pbw
+          path: ${{ inputs.project-path }}/build/*.pbw
+
+  screenshot:
+    if: inputs.enable-screenshots
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJson(needs.build.outputs.platforms) }}
+    steps:
+      - name: Checkout caller repo
+        uses: actions/checkout@v4
+
+      - name: Setup Pebble SDK
+        uses: coredevices/pebble-actions@v1
+        with:
+          sdk-version: ${{ inputs.sdk-version }}
+          pebble-tool-version: ${{ inputs.pebble-tool-version }}
+          install-emulator-deps: "true"
+          cache-write: "false"
+
+      - name: Download PBW
+        uses: actions/download-artifact@v4
+        with:
+          name: pebble-app-pbw
+          path: ${{ inputs.project-path }}/build/
+
+      - name: Start Xvfb
+        run: |
+          Xvfb :99 -screen 0 1024x768x24 &
+          echo "DISPLAY=:99" >> "$GITHUB_ENV"
+
+      - name: Install app on emulator
+        run: pebble install --emulator ${{ matrix.platform }} ${{ inputs.project-path }}/build/*.pbw
+
+      - name: Wait for app to render
+        run: sleep 8
+
+      - name: Capture screenshot
+        run: pebble screenshot --emulator ${{ matrix.platform }} --no-open screenshot-${{ matrix.platform }}.png
+
+      - name: Kill emulator
+        if: always()
+        run: pebble kill --force
+
+      - name: Validate screenshot
+        run: |
+          file screenshot-${{ matrix.platform }}.png | grep -q "PNG image data"
+
+      - name: Upload screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshot-${{ matrix.platform }}
+          path: screenshot-${{ matrix.platform }}.png
+
+  release:
+    if: inputs.create-release && startsWith(github.ref, 'refs/tags/')
+    needs: [build, screenshot]
+    # Run release even if screenshots were skipped (disabled)
+    # The 'if' on screenshot job handles this — when screenshots are disabled,
+    # the screenshot job is skipped and needs still passes.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download PBW
+        uses: actions/download-artifact@v4
+        with:
+          name: pebble-app-pbw
+          path: release-assets/
+
+      - name: Download screenshots
+        if: inputs.enable-screenshots
+        uses: actions/download-artifact@v4
+        with:
+          pattern: screenshot-*
+          path: release-assets/
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
